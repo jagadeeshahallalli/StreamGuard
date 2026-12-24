@@ -1,0 +1,66 @@
+name: Cloud Kafka Demo
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: streamguard-cloud-demo
+  cancel-in-progress: false
+
+jobs:
+  stream-telemetry:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+
+      - name: Configure temporary infrastructure
+        run: echo "POSTGRES_PASSWORD=$(openssl rand -hex 24)" >> "$GITHUB_ENV"
+
+      - name: Start Kafka
+        run: |
+          docker compose up -d kafka
+
+          timeout 120 bash -c \
+            'until docker compose exec -T kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --list; do sleep 3; done'
+
+          docker compose exec -T kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic streamguard.events --partitions 3 --replication-factor 1
+
+          docker compose exec -T kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic streamguard.dead-letter --partitions 1 --replication-factor 1
+
+      - name: Install dependencies and train model
+        working-directory: backend
+        run: |
+          pip install -r requirements.txt
+          python -m app.train_model
+
+      - name: Stream events to Neon
+        working-directory: backend
+        env:
+          DATABASE_URL: ${{ secrets.STREAMGUARD_WRITER_URL }}
+        run: |
+          test -n "$DATABASE_URL"
+
+          export PGSSLROOTCERT="$(python -m certifi)"
+
+          python -m app.consumer --max-events 30 --idle-timeout 90 &
+          consumer_pid=$!
+
+          trap 'kill "$consumer_pid" 2>/dev/null || true' EXIT
+
+          python -m app.producer --count 30 --interval 1 --seed "$GITHUB_RUN_NUMBER" --anomaly-rate 0.20
+
+          wait "$consumer_pid"
+
+      - name: Stop temporary Kafka
+        if: always()
+        run: docker compose down -v
